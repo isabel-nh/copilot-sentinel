@@ -1,0 +1,8 @@
+{
+  "fileTypes": {
+    ".java": { "style": "line", "prefix": "//" },
+    ".html": { "style": "block", "prefix": "<!--", "suffix": "-->" },
+    ".jsonc": { "style": "line", "prefix": "//", "skip": ["^\\s*[\\[{]\\s*$"] }
+  },
+  "commitWrapper": "format-commit-message.*\\s-c(\\s|$)"
+}

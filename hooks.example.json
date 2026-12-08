@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "type": "command",
+        "matcher": "*",
+        "command": "node C:/git/isabel-nh/copilot-sentinel/hooks/copilot-sentinel.ts pre",
+        "timeoutSec": 30
+      }
+    ],
+    "PostToolUse": [
+      {
+        "type": "command",
+        "matcher": "*",
+        "command": "node C:/git/isabel-nh/copilot-sentinel/hooks/copilot-sentinel.ts post",
+        "timeoutSec": 60
+      }
+    ]
+  }
+}

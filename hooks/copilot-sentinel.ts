@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyToFile } from './apply.ts'
@@ -9,7 +10,7 @@ import { unstageSentinels } from './gate-tool.ts'
 import { createHost } from './host.ts'
 import { io } from './node-io.ts'
 import { MARKER } from './rules.ts'
-import { scanStagedOrFail } from './scan.ts'
+import { scanStagedDetailed } from './scan.ts'
 import { stageCalls, stagingDenied, stagingSentinels, stagingShared, stagingSharedDenied } from './stage.ts'
 import { buildTable } from './types.ts'
 
@@ -102,9 +103,9 @@ async function main() {
     const c = classify(body, cwd, host.home, wrapper.pattern)
     if (c.kind === 'commit' || c.kind === 'wrapper-commit') {
       const repo = (await repoOf(host, c.repo)) ?? c.repo
-      const violations = await scanStagedOrFail(host, repo, table)
-      if (violations === undefined) emit('deny', 'sentinel: commit blocked. The staged-file scan failed.')
-      if (violations.length > 0) emit('deny', commitBlocked(violations))
+      const scan = await scanStagedDetailed(host, repo, table)
+      if ('error' in scan) emit('deny', `sentinel: commit blocked. The staged-file scan failed in ${repo}: ${scan.error}`)
+      if (scan.violations.length > 0) emit('deny', commitBlocked(scan.violations))
       return
     }
     if (c.kind === 'other') {

@@ -53,14 +53,15 @@ function textCarriesSentinel(text: string, typed: boolean): boolean {
 }
 
 // git grep exits 1 for "no match"; anything above that is a real failure.
-async function grepChunks(host: Host, repo: string, paths: readonly string[], pattern: readonly string[]): Promise<Set<string> | undefined> {
+async function grepChunks(host: Host, repo: string, paths: readonly string[], pattern: readonly string[]): Promise<{ paths: Set<string>; error?: string }> {
   const chunks: string[][] = []
   for (let i = 0; i < paths.length; i += CHUNK) chunks.push(paths.slice(i, i + CHUNK))
   const results = await mapLimit(chunks, CONCURRENCY, chunk =>
     host.git(['grep', '--cached', '--full-name', '-I', '-l', '-z', ...pattern, '--', ...chunk.map(p => `:(top,literal)${p}`)], repo),
   )
-  if (results.some(r => r.exitCode > 1 || r.exitCode < 0)) return undefined
-  return new Set(results.flatMap(r => nulList(r.stdout)))
+  const failed = results.find(r => r.exitCode > 1 || r.exitCode < 0)
+  if (failed !== undefined) return { paths: new Set(), error: gitError(`git grep --cached in ${repo}`, failed) }
+  return { paths: new Set(results.flatMap(r => nulList(r.stdout))) }
 }
 
 // Staged paths whose staged blob carries a sentinel (carriesSentinel), all
@@ -72,36 +73,53 @@ export async function scanStaged(host: Host, repo: string, table: Table): Promis
   return (await scanStagedOrFail(host, repo, table)) ?? []
 }
 
-// As scanStaged, but undefined when the scan itself failed, so the caller can
-// report that the commit went through ungated.
-export async function scanStagedOrFail(host: Host, repo: string, table: Table): Promise<string[] | undefined> {
+export type StagedScan = { violations: string[] } | { error: string }
+
+// As scanStagedOrFail, but a failed scan returns the git error text instead of
+// undefined, so the caller can name the cause in its denial.
+export async function scanStagedDetailed(host: Host, repo: string, table: Table): Promise<StagedScan> {
   try {
     const diff = await host.git(['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z'], repo)
-    if (diff.exitCode !== 0) return undefined
+    if (diff.exitCode !== 0) return { error: gitError(`git diff --cached in ${repo}`, diff) }
     const staged = nulList(diff.stdout)
-    if (staged.length === 0) return []
+    if (staged.length === 0) return { violations: [] }
     const typed = new Set(staged.filter(p => resolveLoose(table, p) !== undefined))
 
     // Text blobs are found by grep over every staged path; non-text blobs
     // (UTF-16, UTF-32) are read only for configured types.
     const marked = await grepChunks(host, repo, staged, ['-F', '-e', MARKER])
+    if (marked.error !== undefined) return { error: marked.error }
     const text = await grepChunks(host, repo, [...typed], ['-e', ''])
-    if (marked === undefined || text === undefined) return undefined
+    if (text.error !== undefined) return { error: text.error }
 
     // undefined: the blob could not be read, which fails the whole scan
     // rather than passing a file that may carry the sentinel.
-    const hits = await mapLimit(staged, CONCURRENCY, async (path): Promise<boolean | undefined> => {
-      if (marked.has(path)) {
+    const hits = await mapLimit(staged, CONCURRENCY, async (path): Promise<boolean | string | undefined> => {
+      if (marked.paths.has(path)) {
         const show = await host.git(['show', `:${path}`], repo)
-        return show.exitCode === 0 ? textCarriesSentinel(show.stdout, typed.has(path)) : undefined
+        if (show.exitCode !== 0) return gitError(`git show :${path} in ${repo}`, show)
+        return textCarriesSentinel(show.stdout, typed.has(path))
       }
-      if (!typed.has(path) || text.has(path)) return false
+      if (!typed.has(path) || text.paths.has(path)) return false
       const blob = await host.readBlob(repo, path, BLOB_CEILING)
-      return blob === undefined ? undefined : carriesSentinel(blob, true)
+      return blob === undefined ? `could not read the staged blob of ${path}` : carriesSentinel(blob, true)
     })
-    if (hits.includes(undefined)) return undefined
-    return staged.filter((_, i) => hits[i])
-  } catch {
-    return undefined
+    const failure = hits.find((h): h is string => typeof h === 'string')
+    if (failure !== undefined) return { error: failure }
+    return { violations: staged.filter((_, i) => hits[i] === true) }
+  } catch (err) {
+    return { error: `staged-file scan threw in ${repo}: ${err instanceof Error ? err.message : String(err)}` }
   }
+}
+
+// As scanStaged, but undefined when the scan itself failed, so the caller can
+// report that the commit went through ungated.
+export async function scanStagedOrFail(host: Host, repo: string, table: Table): Promise<string[] | undefined> {
+  const scan = await scanStagedDetailed(host, repo, table)
+  return 'error' in scan ? undefined : scan.violations
+}
+
+function gitError(what: string, r: { exitCode: number; stderr: string }): string {
+  const detail = r.stderr.trim()
+  return `${what} exited ${r.exitCode}${detail === '' ? '' : `: ${detail}`}`
 }

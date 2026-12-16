@@ -37,7 +37,7 @@ const PLUMBING_ALIAS = new RegExp(`alias\\.[\\w-]+=!?\\s*(?:git\\s+)?(${PLUMBING
 const NOT_PATH = /["'(){}[\],;=`|&<>]/g
 
 export function normalizeDrive(p: string): string {
-  let s = p.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  let s = p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\/\?\//, '')
   const posix = /^\/([A-Za-z])(\/|$)/.exec(s)
   if (posix) s = `${posix[1]!.toUpperCase()}:/${s.slice(3)}`
   return s.length > 3 ? s.replace(/\/+$/, '') : s

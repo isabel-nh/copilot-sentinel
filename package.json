@@ -1,0 +1,8 @@
+{
+  "name": "copilot-sentinel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/detect.test.ts"
+  }
+}

@@ -33,4 +33,11 @@ The hook inserts a `TODO: Manual review needed. Please delete this line after re
 - Copilot cannot rewrite tool input. The hook inserts lines after the tool runs, not before.
 - No `commit_gate_status` tool exists. The skill replaces it.
 - No generated `pre-commit` hook, no baseline, and no rollback of moved refs. Commits from a terminal outside Copilot are not gated.
-- The snapshot is stored per session. Parallel shell calls in one session can overwrite it.
+- The snapshot is stored per tool call, keyed by the call id (or a hash of session, tool, directory and command). Parallel shell calls do not overwrite each other. Two identical commands in one directory at once share a key.
+- A file counts as changed only if its content differs from HEAD, MERGE_HEAD, ORIG_HEAD, CHERRY_PICK_HEAD, REBASE_HEAD and the stash (line-ending differences ignored). Files that merge, checkout, pull, rebase, reset or stash wrote are not marked.
+- A `git stash pop` drops the stash ref, so the restored content is no longer recognized as git-written.
+- If another git process holds `index.lock` past the wait (60 s), the hook skips marking and prints a notice.
+
+## Test
+
+`npm test` (Node 24).

@@ -90,6 +90,59 @@ export async function snapshot(host: Host, root: string, table: Table): Promise<
   return hashes === undefined ? undefined : new Map(paths.map((p, i) => [p, hashes[i]!]))
 }
 
+const GIT_SUPPLIED_REVS = ['HEAD', 'MERGE_HEAD', 'ORIG_HEAD', 'CHERRY_PICK_HEAD', 'REBASE_HEAD', 'refs/stash']
+
+const HASH_FILTERED = 'cd "$1" || exit 1; shift; printf "%s\\n" "$@" | git hash-object --stdin-paths'
+
+// Untracked paths never show in `git diff`. Compare their filtered hash with
+// the blob that the revision holds at the same path.
+async function untrackedDiffering(host: Host, root: string, rev: string, paths: readonly string[]): Promise<string[]> {
+  if (paths.length === 0) return []
+  const blobs = new Map<string, string>()
+  for (let i = 0; i < paths.length; i += CHUNK) {
+    const r = await host.git(['--literal-pathspecs', 'ls-tree', '-r', '-z', rev, '--', ...paths.slice(i, i + CHUNK)], root)
+    if (r.exitCode !== 0) return [...paths]
+    for (const rec of r.stdout.split('\u0000')) {
+      const tab = rec.indexOf('\t')
+      if (tab > 0) blobs.set(rec.slice(tab + 1), rec.slice(0, tab).split(' ')[2]!)
+    }
+  }
+  const held = paths.filter(p => blobs.has(p))
+  const out: string[] = paths.filter(p => !blobs.has(p))
+  for (let i = 0; i < held.length; i += CHUNK) {
+    const chunk = held.slice(i, i + CHUNK)
+    const r = await host.bash(HASH_FILTERED, [root, ...chunk])
+    const hashes = r.exitCode === 0 ? r.stdout.split(/\r?\n/).filter(h => h !== '') : []
+    if (hashes.length !== chunk.length) out.push(...chunk)
+    else out.push(...chunk.filter((p, j) => hashes[j] !== blobs.get(p)))
+  }
+  return out
+}
+
+// The paths whose content matches no revision that git itself writes into the
+// working tree. Merge, checkout, pull, rebase, reset and stash write such
+// content, and so does a line-ending or attribute renormalization. An agent
+// edit adds text, so it matches none of them. Filters apply, and a difference
+// in line endings alone does not count.
+export async function differsFromGit(host: Host, root: string, entries: readonly StatusEntry[]): Promise<string[]> {
+  let tracked = entries.filter(e => e.y !== '?').map(e => e.path)
+  let untracked = entries.filter(e => e.y === '?').map(e => e.path)
+  for (const rev of GIT_SUPPLIED_REVS) {
+    if (tracked.length === 0 && untracked.length === 0) break
+    if ((await host.git(['rev-parse', '--verify', '-q', `${rev}^{commit}`], root)).exitCode !== 0) continue
+    const differing = new Set<string>()
+    let failed = false
+    for (let i = 0; i < tracked.length; i += CHUNK) {
+      const r = await host.git(['--literal-pathspecs', 'diff', '--name-only', '-z', '--ignore-cr-at-eol', rev, '--', ...tracked.slice(i, i + CHUNK)], root)
+      if (r.exitCode !== 0) failed = true
+      for (const p of r.stdout.split('\u0000')) if (p !== '') differing.add(p)
+    }
+    if (!failed) tracked = tracked.filter(p => differing.has(p))
+    untracked = await untrackedDiffering(host, root, rev, untracked)
+  }
+  return [...tracked, ...untracked]
+}
+
 // Worktree-dirty typed files the command changed. With a snapshot: files that
 // were not dirty before, or whose content differs from it, whatever their
 // modification time (a rename keeps it, `touch -d` resets it). Without one:
@@ -98,7 +151,7 @@ export async function changedSince(host: Host, root: string, start: number, tabl
   const entries = await dirtyEntries(host, root, table)
   if (entries === undefined) return []
   const conflicts = await Promise.all(entries.map(e => gitConflictCopy(host, root, e)))
-  const paths = entries.filter((_, i) => !conflicts[i]).map(e => e.path)
+  const paths = await differsFromGit(host, root, entries.filter((_, i) => !conflicts[i]))
   if (before !== undefined) {
     const known = paths.filter(p => before.has(p))
     const hashes = await hashAll(host, root, known)

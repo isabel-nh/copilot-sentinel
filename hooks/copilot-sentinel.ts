@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyToFile } from './apply.ts'
 import { bypassDenied, classify, compileWrapper, findRoots, hookBypass, normalizeDrive, plumbingCall, plumbingDenied, repoOf } from './command.ts'
-import { changedSince, snapshot } from './detect.ts'
+import { changedSince, indexSettled, snapshot } from './detect.ts'
 import { unstageSentinels } from './gate-tool.ts'
 import { createHost } from './host.ts'
 import { io } from './node-io.ts'
@@ -30,7 +31,26 @@ function loadConfig(): Config {
 
 const count = (s: unknown) => (typeof s === 'string' ? s.split(MARKER).length - 1 : 0)
 const str = (v: unknown) => (typeof v === 'string' ? v : undefined)
-const statePath = (id: string) => join(STATE_DIR, `${id.replace(/[^\w-]/g, '_')}.json`)
+const stateKey = (session: string, tool: string, cwd: string, command: string, callId: string | undefined) =>
+  createHash('sha1').update(callId ?? [session, tool, cwd, command].join('\u0000')).digest('hex').slice(0, 24)
+const statePath = (key: string) => join(STATE_DIR, `${key}.json`)
+const STATE_MAX_AGE_MS = 60 * 60 * 1000
+
+function pruneState() {
+  try {
+    for (const f of readdirSync(STATE_DIR)) {
+      const p = join(STATE_DIR, f)
+      if (Date.now() - statSync(p).mtimeMs > STATE_MAX_AGE_MS) rmSync(p, { force: true })
+    }
+  } catch {}
+}
+
+function saveState(key: string, data: unknown) {
+  mkdirSync(STATE_DIR, { recursive: true })
+  const tmp = `${statePath(key)}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(data))
+  renameSync(tmp, statePath(key))
+}
 
 function emit(decision: 'deny' | 'ask', reason: string): never {
   process.stdout.write(JSON.stringify({ permissionDecision: decision, permissionDecisionReason: reason, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } }))
@@ -58,6 +78,8 @@ async function main() {
   const wrapper = compileWrapper(config.commitWrapper)
   const filePath = str(args.path) ?? str(args.file_path) ?? str(args.filePath)
   const command = str(args.command)
+  const callId = str(input.tool_call_id) ?? str(input.toolCallId) ?? str(input.tool_use_id) ?? str(input.toolUseId)
+  const key = stateKey(session, tool, cwd, command ?? '', callId)
 
   if (phase === 'pre') {
     if (EDIT.has(tool)) {
@@ -92,8 +114,8 @@ async function main() {
         const s = await snapshot(host, root, table)
         snaps[root] = s === undefined ? null : [...s]
       }
-      mkdirSync(STATE_DIR, { recursive: true })
-      writeFileSync(statePath(session), JSON.stringify({ start: Date.now(), snaps }))
+      pruneState()
+      saveState(key, { start: Date.now(), snaps })
     }
     return
   }
@@ -101,6 +123,7 @@ async function main() {
   if (phase === 'post') {
     const marked: string[] = []
     const failed: string[] = []
+    const unsettled: string[] = []
     const mark = async (path: string) => {
       const repo = await repoOf(host, path)
       if (repo === undefined) return
@@ -115,17 +138,22 @@ async function main() {
     } else if (SHELL.has(tool)) {
       let state: { start: number; snaps: Record<string, [string, string][] | null> } | undefined
       try {
-        state = JSON.parse(readFileSync(statePath(session), 'utf8'))
+        state = JSON.parse(readFileSync(statePath(key), 'utf8'))
       } catch {}
       if (state !== undefined) {
         for (const [root, snap] of Object.entries(state.snaps)) {
+          if (!(await indexSettled(host, root))) {
+            unsettled.push(root)
+            continue
+          }
           for (const path of await changedSince(host, root, state.start, table, snap === null ? undefined : new Map(snap))) await mark(path)
           await unstageSentinels(host, root, table)
         }
-        writeFileSync(statePath(session), '{}')
+        rmSync(statePath(key), { force: true })
       }
     }
     const parts: string[] = []
+    if (unsettled.length > 0) parts.push(`sentinel: skipped marking because another git process holds the index lock in:\n${unsettled.map(p => `  ${p}`).join('\n')}`)
     if (marked.length > 0) parts.push(`sentinel: added a review line to:\n${marked.map(p => `  ${p}`).join('\n')}`)
     if (failed.length > 0) parts.push(`sentinel: could not add a review line to:\n${failed.map(p => `  ${p}`).join('\n')}`)
     if (parts.length > 0) notice(parts.join('\n'))
